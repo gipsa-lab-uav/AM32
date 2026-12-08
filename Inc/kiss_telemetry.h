@@ -23,4 +23,11 @@ extern uint8_t aTxBuffer[49] __attribute__((aligned(4)));
 void makeTelemPackage(int8_t temp, uint16_t voltage, uint16_t current, uint16_t consumption, uint16_t e_rpm);
 void makeInfoPacket(void);
 
+/*
+  Send a text log message out the telemetry UART.
+  Lightweight formatting: supports %c %s %d %u %x %X and %% .
+  The message is bounded by the size of aTxBuffer (49 bytes).
+*/
+void send_log_message(const char *fmt, ...);
+
 #endif
