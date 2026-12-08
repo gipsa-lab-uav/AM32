@@ -285,7 +285,7 @@ fastPID speedPid = { // commutation speed loop time
     .Ki = 0,
     .Kd = 100,
     .integral_limit = 10000,
-    .output_limit = 20470000
+    .output_limit = 2047 //20470000
 };
 
 fastPID currentPid = { // 1khz loop time
@@ -645,6 +645,54 @@ int32_t doPidCalculations2(struct fastPID *pidnow, int actual, int target){
 
 }
 
+#define PID_SHIFT 16
+#define PID_D_FILTER_SHIFT 2
+int32_t doPidCalculations3(struct fastPID *pid, int32_t measurement, int32_t setpoint, int32_t feed_forward)
+{
+    int32_t error = setpoint - measurement;
+    
+    // 1. Feedforward term (scaled by 2^16)
+    int32_t FF = feed_forward << PID_SHIFT;
+
+    // 2. Proportional term (scaled by 2^16)
+    int32_t P = pid->Kp * error;
+
+    // 3. Integral term (accumulated and scaled by 2^16)
+    pid->integral += pid->Ki * error;
+
+    // 4. Filtered Derivative on Measurement
+    // Raw derivative (scaled by 2^16)
+    int32_t raw_D = -pid->Kd * (measurement - pid->last_error);
+    pid->last_error = measurement;
+    
+    // Single-pole IIR filter: D[n] = D[n-1] + ((raw_D - D[n-1]) >> shift)
+    int32_t D = pid->derivative + ((raw_D - pid->derivative) >> PID_D_FILTER_SHIFT);
+    pid->derivative = D;
+
+    // 5. Dynamic Anti-Windup Clamping (accounting for FF and filtered D)
+    int32_t max_int = (pid->output_limit << PID_SHIFT) - P - D - FF;
+    int32_t min_int = 0 - P - D - FF;
+
+    if (max_int < 0 || min_int > 0) {
+        pid->integral = 0;
+    } else if (pid->integral > max_int) {
+        pid->integral = max_int;
+    } else if (pid->integral < min_int) {
+        pid->integral = min_int;
+    }
+
+    // 6. Sum all terms, round, and scale back down
+    int32_t output = (FF + P + pid->integral + D + (1 << (PID_SHIFT - 1))) >> PID_SHIFT;
+
+    // 7. Final Output Saturation
+    if (output > pid->output_limit) return pid->output_limit;
+    if (output < 0) return 0;
+
+    return output;
+}
+
+
+
 void loadEEpromSettings()
 {
     read_flash_bin(eepromBuffer.buffer, eeprom_address, sizeof(eepromBuffer.buffer));
@@ -875,9 +923,9 @@ void loadEEpromSettings()
         MINIMUM_RPM_SPEED_CONTROL=eepromBuffer.rpm.rpm_min*200;
         MAXIMUM_RPM_SPEED_CONTROL=eepromBuffer.rpm.rpm_max*200;
         
-        speedPid.Kp = (eepromBuffer.rpm.kp_high << 8) + eepromBuffer.rpm.kp_low;
-        speedPid.Ki = (eepromBuffer.rpm.ki_high << 8) + eepromBuffer.rpm.ki_low;
-        speedPid.Kd = (eepromBuffer.rpm.kd_high << 8) + eepromBuffer.rpm.kd_low;
+        speedPid.Kp = (eepromBuffer.rpm.kp_high << 12) + (eepromBuffer.rpm.kp_low << 4);
+        speedPid.Ki = (eepromBuffer.rpm.ki_high << 8) + (eepromBuffer.rpm.ki_low);
+        speedPid.Kd = (eepromBuffer.rpm.kd_high << 16) + (eepromBuffer.rpm.kd_low<<8);
         speedPid.integral_limit = ((eepromBuffer.rpm.integral_limit_high<<8) + eepromBuffer.rpm.integral_limit_low)*1000;
     }
     temp_comp_pwm = eepromBuffer.comp_pwm;
@@ -1401,7 +1449,7 @@ void setInput()
                         speedPid.error = 0;
                         input_override = 0;
                     } else {
-                        input = (uint16_t)(input_override / 10000); // speed control pid override
+                        input = (uint16_t)input_override;// input = (uint16_t)(input_override / 10000); // speed control pid override
                         if (input > 2047) {
                             input = 2047;
                         }
@@ -1410,8 +1458,7 @@ void setInput()
                         }
                     }
                 } else {
-
-                    input = (uint16_t)(input_override / 10000); // speed control pid override
+                    input = (uint16_t)(input_override); // input = (uint16_t)(input_override / 10000); // speed control pid override
                     if (input > 2047) {
                         input = 2047;
                     }
@@ -1693,10 +1740,16 @@ void tenKhzRoutine()
                 //input_override = (target_rpm*2047)/(motor_kv*battery_voltage/100) - doPidCalculations(&speedPid, rpm, target_rpm)/10000;
                 //input_override = (target_rpm*2047)/(motor_kv*battery_voltage/100) + (float) doPidCalculations2(&speedPid, rpm, target_rpm);
 
-                input_override = 10000*(((int32_t)target_rpm*2047)/((int32_t)motor_kv*(int32_t)battery_voltage/100)) + doPidCalculations2(&speedPid, rpm, target_rpm);
-
-                if(input_override > 2047*10000){
-                    input_override = 2047*10000;
+                //input_override = 10000*(((int32_t)target_rpm*2047)/((int32_t)motor_kv*(int32_t)battery_voltage/100)) + doPidCalculations2(&speedPid, rpm, target_rpm);
+                
+                int32_t ff = ((int32_t)target_rpm*2047)/((int32_t)motor_kv*(int32_t)battery_voltage/100);
+                input_override = doPidCalculations3(&speedPid, rpm, target_rpm, ff);
+                
+                // if(input_override > 2047*10000){
+                //     input_override = 2047*10000;
+                // }
+                if(input_override > 2047){
+                    input_override = 2047;
                 }
                 if(input_override < 0){
                     input_override = 0;
